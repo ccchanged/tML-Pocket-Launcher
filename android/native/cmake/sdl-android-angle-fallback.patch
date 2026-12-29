@@ -1,0 +1,55 @@
+diff --git a/src/video/android/SDL_androidrenderer.c b/src/video/android/SDL_androidrenderer.c
+index de974b7..61dae82 100644
+--- a/src/video/android/SDL_androidrenderer.c
++++ b/src/video/android/SDL_androidrenderer.c
+@@ -148,6 +148,24 @@ static void Android_SetGl4esEnvironment(void)
+     SDL_setenv_unsafe("LIBGL_SHRINKPOP", "0", 0);
+ }
+
++static void Android_CleanupFailedRenderer(void)
++{
++    if (gles_handle) {
++        dlclose(gles_handle);
++        gles_handle = NULL;
++    }
++    loaded_egl_path[0] = '\0';
++    current_renderer = &renderer_backends[0];
++    SDL_unsetenv_unsafe("FNA3D_OPENGL_LIBRARY");
++    SDL_unsetenv_unsafe("FNA3D_OPENGL_DRIVER");
++    SDL_unsetenv_unsafe("SDL_VIDEO_GL_DRIVER");
++    SDL_unsetenv_unsafe("LD_PRELOAD");
++    SDL_unsetenv_unsafe("FNA3D_OPENGL_USE_MAP_BUFFER_RANGE");
++    SDL_unsetenv_unsafe("TML_EGL_BLOB_CACHE_DIR");
++    SDL_unsetenv_unsafe("RALCORE_RENDERER");
++    SDL_unsetenv_unsafe("RALCORE_EGL");
++}
++
+ bool Android_LoadRenderer(const char *renderer_name)
+ {
+     const SDL_AndroidRendererBackend *backend;
+@@ -177,14 +195,14 @@ bool Android_LoadRenderer(const char *renderer_name)
+
+     if (!backend->egl_library) {
+         RAL_LOGE("Renderer %s has no EGL library", backend->name);
+-        current_renderer = &renderer_backends[0];
++        Android_CleanupFailedRenderer();
+         return false;
+     }
+
+     if (backend->gles_library && SDL_strcmp(backend->gles_library, backend->egl_library) != 0 && !gles_handle) {
+         gles_handle = Android_DlopenRendererLibrary(backend->gles_library, NULL, 0);
+         if (!gles_handle) {
+-            current_renderer = &renderer_backends[0];
++            Android_CleanupFailedRenderer();
+             return false;
+         }
+     }
+@@ -193,7 +211,7 @@ bool Android_LoadRenderer(const char *renderer_name)
+         loaded_egl_path[0] = '\0';
+         renderer_handle = Android_DlopenRendererLibrary(backend->egl_library, loaded_egl_path, sizeof(loaded_egl_path));
+         if (!renderer_handle) {
+-            current_renderer = &renderer_backends[0];
++            Android_CleanupFailedRenderer();
+             return false;
+         }
+     }

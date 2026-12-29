@@ -108,9 +108,10 @@ execute_process(
 target_compile_definitions(FNA3D PRIVATE
     FNA3D_GL_TEXTURE_SAMPLERS FNA3D_GL_TARGET_DISCARD FNA3D_GL_PROGRAM_CACHE)
 set(mojo_program_cache_patch "${CMAKE_CURRENT_LIST_DIR}/mojoshader-gl-program-cache.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mojo_program_cache_patch}")
+set(angle_stability_perf_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-angle-stability-and-perf.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mojo_program_cache_patch}" "${angle_stability_perf_patch}")
 execute_process(
-    COMMAND "${GIT_EXECUTABLE}" --git-dir=.unused-git-dir apply --ignore-space-change "${mojo_program_cache_patch}"
+    COMMAND "${GIT_EXECUTABLE}" --git-dir=.unused-git-dir apply --ignore-space-change "${mojo_program_cache_patch}" "${angle_stability_perf_patch}"
     WORKING_DIRECTORY "${fna_overlay}"
     COMMAND_ERROR_IS_FATAL ANY
 )

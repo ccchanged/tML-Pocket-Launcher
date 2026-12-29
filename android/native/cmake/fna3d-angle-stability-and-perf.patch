@@ -1,0 +1,198 @@
+diff --git a/MojoShader/mojoshader_opengl.c b/MojoShader/mojoshader_opengl.c
+index 378a2fb..be28172 100644
+--- a/MojoShader/mojoshader_opengl.c
++++ b/MojoShader/mojoshader_opengl.c
+@@ -990,20 +990,74 @@ static void tml_init_gl_program_cache(void)
+     if (numFormats <= 0)
+         return;
+
+-    n = snprintf(ctx->program_cache_dir, sizeof (ctx->program_cache_dir), "%s/gl-program-cache", cacheRoot);
+-    if (n <= 0 || (size_t) n >= sizeof (ctx->program_cache_dir))
+-        return;
+-    if (mkdir(ctx->program_cache_dir, 0700) != 0 && errno != EEXIST)
+-        return;
++    {
++        const char *glDriver = getenv("FNA3D_OPENGL_DRIVER");
++        const char *vkDriverId = getenv("TML_VULKAN_DRIVER_ID");
++        if (glDriver != NULL && strcmp(glDriver, "angle") == 0)
++        {
++            char safeDriver[64];
++            char angleRoot[512];
++            size_t outIdx = 0;
++            if (vkDriverId != NULL && vkDriverId[0] != '\0')
++            {
++                size_t i;
++                for (i = 0; vkDriverId[i] != '\0' && outIdx + 1 < sizeof (safeDriver); i++)
++                {
++                    unsigned char c = (unsigned char) vkDriverId[i];
++                    int okChar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
++                    if (outIdx == 0 && c == '.')
++                        continue;
++                    safeDriver[outIdx++] = okChar ? (char) c : '_';
++                }
++            }
++            if (outIdx == 0)
++            {
++                memcpy(safeDriver, "system", 7);
++            }
++            else
++            {
++                safeDriver[outIdx] = '\0';
++            }
++            n = snprintf(angleRoot, sizeof (angleRoot), "%s/gl-program-cache-angle", cacheRoot);
++            if (n <= 0 || (size_t) n >= sizeof (angleRoot))
++                return;
++            if (mkdir(angleRoot, 0700) != 0 && errno != EEXIST)
++                return;
++            n = snprintf(ctx->program_cache_dir, sizeof (ctx->program_cache_dir), "%s/gl-program-cache-angle/%s", cacheRoot, safeDriver);
++            if (n <= 0 || (size_t) n >= sizeof (ctx->program_cache_dir))
++                return;
++            if (mkdir(ctx->program_cache_dir, 0700) != 0 && errno != EEXIST)
++                return;
++            vendor = (const char *) ctx->glGetString(GL_VENDOR);
++            renderer = (const char *) ctx->glGetString(GL_RENDERER);
++            version = (const char *) ctx->glGetString(GL_VERSION);
++            driverHash = 14695981039346656037ULL;
++            if (vendor) driverHash = tml_fnv1a_64_update(driverHash, vendor, strlen(vendor) + 1);
++            if (renderer) driverHash = tml_fnv1a_64_update(driverHash, renderer, strlen(renderer) + 1);
++            if (version) driverHash = tml_fnv1a_64_update(driverHash, version, strlen(version) + 1);
++            driverHash = tml_fnv1a_64_update(driverHash, ctx->profile, strlen(ctx->profile) + 1);
++            driverHash = tml_fnv1a_64_update(driverHash, glDriver, strlen(glDriver) + 1);
++            driverHash = tml_fnv1a_64_update(driverHash, safeDriver, strlen(safeDriver) + 1);
++        }
++        else
++        {
++            n = snprintf(ctx->program_cache_dir, sizeof (ctx->program_cache_dir), "%s/gl-program-cache", cacheRoot);
++            if (n <= 0 || (size_t) n >= sizeof (ctx->program_cache_dir))
++                return;
++            if (mkdir(ctx->program_cache_dir, 0700) != 0 && errno != EEXIST)
++                return;
+
+-    vendor = (const char *) ctx->glGetString(GL_VENDOR);
+-    renderer = (const char *) ctx->glGetString(GL_RENDERER);
+-    version = (const char *) ctx->glGetString(GL_VERSION);
+-    driverHash = 14695981039346656037ULL;
+-    if (vendor) driverHash = tml_fnv1a_64_update(driverHash, vendor, strlen(vendor) + 1);
+-    if (renderer) driverHash = tml_fnv1a_64_update(driverHash, renderer, strlen(renderer) + 1);
+-    if (version) driverHash = tml_fnv1a_64_update(driverHash, version, strlen(version) + 1);
+-    driverHash = tml_fnv1a_64_update(driverHash, ctx->profile, strlen(ctx->profile) + 1);
++            vendor = (const char *) ctx->glGetString(GL_VENDOR);
++            renderer = (const char *) ctx->glGetString(GL_RENDERER);
++            version = (const char *) ctx->glGetString(GL_VERSION);
++            driverHash = 14695981039346656037ULL;
++            if (vendor) driverHash = tml_fnv1a_64_update(driverHash, vendor, strlen(vendor) + 1);
++            if (renderer) driverHash = tml_fnv1a_64_update(driverHash, renderer, strlen(renderer) + 1);
++            if (version) driverHash = tml_fnv1a_64_update(driverHash, version, strlen(version) + 1);
++            driverHash = tml_fnv1a_64_update(driverHash, ctx->profile, strlen(ctx->profile) + 1);
++        }
++    }
+
+     ctx->program_cache_driver_hash = driverHash;
+     ctx->program_cache_bytes_since_prune = 0;
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 6829945..9fa2695 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -6078,23 +6078,40 @@ static void OPENGL_SetVertexBufferData(
+ 		/* 如果映射失败，回退到传统方法 */
+ 	}
+
+-	/* 传统方法（不支持 map_buffer_range 或映射失败时的回退） */
+-	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
++	/* BufferSubData path (used by ANGLE / Zink and as MapBufferRange fallback).
++	 * Coalesce full-buffer DISCARD and full non-streamed NONE overwrites into a single
++	 * glBufferData upload so ANGLE orphans and uploads in one call without GPU read stalls. */
++	if ((options == FNA3D_SETDATAOPTIONS_DISCARD || fullOverwriteNone) &&
++		offsetInBytes == 0 &&
++		(intptr_t) dataLength == glBuffer->size &&
++		glBuffer->streamSpace == 0)
+ 	{
+ 		renderer->glBufferData(
+ 			GL_ARRAY_BUFFER,
+-			glBuffer->size + glBuffer->streamSpace,
+-			NULL,
++			glBuffer->size,
++			data,
+ 			glBuffer->dynamic
+ 		);
+ 	}
++	else
++	{
++		if (options == FNA3D_SETDATAOPTIONS_DISCARD)
++		{
++			renderer->glBufferData(
++				GL_ARRAY_BUFFER,
++				glBuffer->size + glBuffer->streamSpace,
++				NULL,
++				glBuffer->dynamic
++			);
++		}
+
+-	renderer->glBufferSubData(
+-            GL_ARRAY_BUFFER,
+-		glBuffer->streamOffset + (GLintptr) offsetInBytes,
+-            dataLength,
+-            data
+-	);
++		renderer->glBufferSubData(
++			GL_ARRAY_BUFFER,
++			glBuffer->streamOffset + (GLintptr) offsetInBytes,
++			dataLength,
++			data
++		);
++	}
+ 	if (renderer->perfDiagnosticsEnabled)
+ 	{
+ 		renderer->perfSubDataWrites += 1;
+@@ -6331,23 +6348,40 @@ static void OPENGL_SetIndexBufferData(
+ 		/* 映射失败时回退到传统方法 */
+ 	}
+
+-	/* 传统方法 */
+-	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
++	/* BufferSubData path (used by ANGLE / Zink and as MapBufferRange fallback).
++	 * Coalesce full-buffer DISCARD and full non-streamed NONE overwrites into a single
++	 * glBufferData upload so ANGLE orphans and uploads in one call without GPU read stalls. */
++	if ((options == FNA3D_SETDATAOPTIONS_DISCARD || fullOverwriteNone) &&
++		offsetInBytes == 0 &&
++		(intptr_t) dataLength == glBuffer->size &&
++		glBuffer->streamSpace == 0)
+ 	{
+ 		renderer->glBufferData(
+ 			GL_ELEMENT_ARRAY_BUFFER,
+-			glBuffer->size + glBuffer->streamSpace,
+-			NULL,
++			glBuffer->size,
++			data,
+ 			glBuffer->dynamic
+ 		);
+ 	}
++	else
++	{
++		if (options == FNA3D_SETDATAOPTIONS_DISCARD)
++		{
++			renderer->glBufferData(
++				GL_ELEMENT_ARRAY_BUFFER,
++				glBuffer->size + glBuffer->streamSpace,
++				NULL,
++				glBuffer->dynamic
++			);
++		}
+
+-	renderer->glBufferSubData(
+-		GL_ELEMENT_ARRAY_BUFFER,
+-		glBuffer->streamOffset + (GLintptr) offsetInBytes,
+-		(GLsizeiptr) dataLength,
+-		data
+-	);
++		renderer->glBufferSubData(
++			GL_ELEMENT_ARRAY_BUFFER,
++			glBuffer->streamOffset + (GLintptr) offsetInBytes,
++			(GLsizeiptr) dataLength,
++			data
++		);
++	}
+ 	if (renderer->perfDiagnosticsEnabled)
+ 	{
+ 		renderer->perfSubDataWrites += 1;
