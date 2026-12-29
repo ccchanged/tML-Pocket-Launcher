@@ -33,7 +33,6 @@ set(fna_perf_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-android-vulkan-perf.patch")
 set(fna_texture_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-vulkan-texture-lifetime.patch")
 set(fna_vulkan_astc_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-vulkan-astc.patch")
 set(fna_perf_wave2_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-android-perf-wave2.patch")
-set(fna_hyperos_mailbox_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-hyperos-vulkan-mailbox.patch")
 set(gles_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-android-gles.patch")
 set(gles_sdf_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-sdf.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gles_sdf_patch}")
@@ -43,12 +42,10 @@ set(prerotation_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-vulkan-prerotation.patch"
 set(gles_texture_sampler_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-texture-samplers.patch")
 set(gles_tbdr_discard_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-tbdr-discard.patch")
 set(gles_shader_state_fastpath_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-shader-state-fastpath.patch")
-set(gles_stream_discard_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-stream-discard.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gles_stream_discard_patch}")
 set(sdlgpu_sampler_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-sdlgpu-sampler-cache.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gles_color_framebuffer_patch}" "${sampler_state_patch}" "${sdlgpu_sampler_patch}" "${gles_texture_sampler_patch}" "${gles_tbdr_discard_patch}" "${gles_shader_state_fastpath_patch}" "${prerotation_patch}")
 set(astc_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-astc.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fna_patch}" "${fna_perf_patch}" "${fna_texture_patch}" "${fna_vulkan_astc_patch}" "${fna_perf_wave2_patch}" "${fna_hyperos_mailbox_patch}" "${gles_patch}" "${astc_patch}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fna_patch}" "${fna_perf_patch}" "${fna_texture_patch}" "${fna_vulkan_astc_patch}" "${fna_perf_wave2_patch}" "${gles_patch}" "${astc_patch}")
 get_target_property(fna_sources FNA3D SOURCES)
 set(dxvk_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-android-dxvk.patch")
 set(renderer_rework_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-android-renderer-rework.patch")
@@ -108,9 +105,10 @@ execute_process(
 target_compile_definitions(FNA3D PRIVATE
     FNA3D_GL_TEXTURE_SAMPLERS FNA3D_GL_TARGET_DISCARD FNA3D_GL_PROGRAM_CACHE)
 set(mojo_program_cache_patch "${CMAKE_CURRENT_LIST_DIR}/mojoshader-gl-program-cache.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mojo_program_cache_patch}")
+set(gles_stability_perf_patch "${CMAKE_CURRENT_LIST_DIR}/fna3d-gles-stability-and-perf.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mojo_program_cache_patch}" "${gles_stability_perf_patch}")
 execute_process(
-    COMMAND "${GIT_EXECUTABLE}" --git-dir=.unused-git-dir apply --ignore-space-change "${mojo_program_cache_patch}"
+    COMMAND "${GIT_EXECUTABLE}" --git-dir=.unused-git-dir apply --ignore-space-change "${mojo_program_cache_patch}" "${gles_stability_perf_patch}"
     WORKING_DIRECTORY "${fna_overlay}"
     COMMAND_ERROR_IS_FATAL ANY
 )

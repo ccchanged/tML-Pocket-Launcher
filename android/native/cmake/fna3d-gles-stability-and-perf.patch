@@ -1,0 +1,730 @@
+diff --git a/MojoShader/mojoshader_opengl.c b/MojoShader/mojoshader_opengl.c
+index 378a2fb..fdab796 100644
+--- a/MojoShader/mojoshader_opengl.c
++++ b/MojoShader/mojoshader_opengl.c
+@@ -63,6 +63,7 @@ enum {
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
+@@ -75,6 +76,9 @@ enum {
+ #ifndef GL_NUM_PROGRAM_BINARY_FORMATS
+ #define GL_NUM_PROGRAM_BINARY_FORMATS 0x87FE
+ #endif
++#ifndef GL_PROGRAM_BINARY_FORMATS
++#define GL_PROGRAM_BINARY_FORMATS 0x87FF
++#endif
+ #ifndef GL_PROGRAM_BINARY_RETRIEVABLE_HINT
+ #define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257
+ #endif
+@@ -336,6 +340,8 @@ struct MOJOSHADER_glContext
+     uint64 program_cache_driver_hash;
+     size_t program_cache_bytes_since_prune;
+     int program_cache_saves_since_prune;
++    GLint *program_binary_formats;
++    GLint program_binary_format_count;
+     char program_cache_dir[512];
+
+     // interface for profile-specific things.
+@@ -1008,10 +1014,30 @@ static void tml_init_gl_program_cache(void)
+     ctx->program_cache_driver_hash = driverHash;
+     ctx->program_cache_bytes_since_prune = 0;
+     ctx->program_cache_saves_since_prune = 0;
++    if (numFormats > 256)
++        return;
++    ctx->program_binary_formats = (GLint *) Malloc((size_t) numFormats * sizeof (GLint));
++    if (ctx->program_binary_formats == NULL)
++        return;
++    ctx->glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, ctx->program_binary_formats);
++    ctx->program_binary_format_count = numFormats;
+     tml_prune_gl_program_cache(ctx->program_cache_dir);
+     ctx->program_cache_enabled = 1;
+ }
+
++static int tml_is_supported_program_binary_format(GLenum format)
++{
++    GLint i;
++    if (ctx->program_binary_formats == NULL || ctx->program_binary_format_count <= 0)
++        return 0;
++    for (i = 0; i < ctx->program_binary_format_count; i++)
++    {
++        if ((GLenum) ctx->program_binary_formats[i] == format)
++            return 1;
++    }
++    return 0;
++}
++
+ static int tml_build_program_cache_path(
+     MOJOSHADER_glShader *vshader,
+     MOJOSHADER_glShader *pshader,
+@@ -1061,7 +1087,8 @@ static int tml_try_load_program_binary(GLuint program, const char *path)
+         header.magic != TML_GLBIN_MAGIC ||
+         header.driverHash != ctx->program_cache_driver_hash ||
+         header.binaryLength == 0 ||
+-        header.binaryLength > TML_GLBIN_MAX_BYTES)
++        header.binaryLength > TML_GLBIN_MAX_BYTES ||
++        !tml_is_supported_program_binary_format((GLenum) header.binaryFormat))
+     {
+         fclose(fp);
+         remove(path);
+@@ -1101,42 +1128,115 @@ static int tml_try_load_program_binary(GLuint program, const char *path)
+     return 1;
+ }
+
+-#include <pthread.h>
++#define TML_GLBIN_QUEUE_MAX_JOBS 64
++#define TML_GLBIN_QUEUE_MAX_BYTES (16u * 1024u * 1024u)
+
+ typedef struct TmlGlBinWriteJob {
+     TmlGlBinHeader header;
++    char dirPath[512];
+     char path[600];
+     char tmpPath[640];
+     void *data;
+     size_t len;
++    struct TmlGlBinWriteJob *next;
+ } TmlGlBinWriteJob;
+
+-static volatile int tml_glbin_inflight_count = 0, tml_glbin_tmp_seq = 0;
++static pthread_mutex_t tml_glbin_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t tml_glbin_queue_cond = PTHREAD_COND_INITIALIZER;
++static TmlGlBinWriteJob *tml_glbin_queue_head = NULL;
++static TmlGlBinWriteJob *tml_glbin_queue_tail = NULL;
++static int tml_glbin_queue_count = 0;
++static size_t tml_glbin_queue_bytes = 0;
++static int tml_glbin_worker_started = 0;
++static int tml_glbin_worker_stop = 0;
++static pthread_t tml_glbin_worker_thread;
++static unsigned int tml_glbin_tmp_seq = 0;
++static size_t tml_glbin_bytes_since_prune = 0;
++static int tml_glbin_saves_since_prune = 0;
+
+ static void *tml_glbin_write_worker(void *arg)
+ {
+-    TmlGlBinWriteJob *job = (TmlGlBinWriteJob *) arg;
+-    FILE *fp = fopen(job->tmpPath, "wb");
+-    if (fp != NULL)
++    (void) arg;
++    for (;;)
+     {
+-        int writeOk = (fwrite(&job->header, sizeof (job->header), 1, fp) == 1) &&
+-                      (fwrite(job->data, 1, job->len, fp) == job->len);
+-        if (fclose(fp) == 0 && writeOk)
++        TmlGlBinWriteJob *job = NULL;
++        FILE *fp;
++        pthread_mutex_lock(&tml_glbin_queue_mutex);
++        while (tml_glbin_queue_head == NULL && !tml_glbin_worker_stop)
+         {
+-            if (rename(job->tmpPath, job->path) != 0)
+-                remove(job->tmpPath);
++            pthread_cond_wait(&tml_glbin_queue_cond, &tml_glbin_queue_mutex);
+         }
+-        else
++        if (tml_glbin_queue_head == NULL && tml_glbin_worker_stop)
+         {
+-            remove(job->tmpPath);
++            pthread_mutex_unlock(&tml_glbin_queue_mutex);
++            break;
++        }
++        job = tml_glbin_queue_head;
++        tml_glbin_queue_head = job->next;
++        if (tml_glbin_queue_head == NULL)
++            tml_glbin_queue_tail = NULL;
++        tml_glbin_queue_count--;
++        tml_glbin_queue_bytes = tml_glbin_queue_bytes > job->len ? (tml_glbin_queue_bytes - job->len) : 0;
++        pthread_mutex_unlock(&tml_glbin_queue_mutex);
++
++        fp = fopen(job->tmpPath, "wb");
++        if (fp != NULL)
++        {
++            int writeOk = (fwrite(&job->header, sizeof (job->header), 1, fp) == 1) &&
++                          (fwrite(job->data, 1, job->len, fp) == job->len);
++            if (fclose(fp) == 0 && writeOk)
++            {
++                if (rename(job->tmpPath, job->path) != 0)
++                {
++                    remove(job->tmpPath);
++                }
++                else
++                {
++                    tml_glbin_bytes_since_prune += sizeof (job->header) + job->len;
++                    tml_glbin_saves_since_prune++;
++                    if (tml_glbin_bytes_since_prune >= TML_GLBIN_PRUNE_TRIGGER_BYTES ||
++                        tml_glbin_saves_since_prune >= TML_GLBIN_PRUNE_TRIGGER_SAVES)
++                    {
++                        tml_glbin_bytes_since_prune = 0;
++                        tml_glbin_saves_since_prune = 0;
++                        tml_prune_gl_program_cache(job->dirPath);
++                    }
++                }
++            }
++            else
++            {
++                remove(job->tmpPath);
++            }
+         }
++        free(job->data);
++        free(job);
+     }
+-    free(job->data);
+-    free(job);
+-    __sync_sub_and_fetch(&tml_glbin_inflight_count, 1);
+     return NULL;
+ }
+
++static void tml_glbin_shutdown_writer(void)
++{
++    pthread_t th;
++    int joinNeeded = 0;
++    pthread_mutex_lock(&tml_glbin_queue_mutex);
++    if (tml_glbin_worker_started)
++    {
++        tml_glbin_worker_stop = 1;
++        pthread_cond_broadcast(&tml_glbin_queue_cond);
++        th = tml_glbin_worker_thread;
++        tml_glbin_worker_started = 0;
++        joinNeeded = 1;
++    }
++    pthread_mutex_unlock(&tml_glbin_queue_mutex);
++    if (joinNeeded)
++    {
++        pthread_join(th, NULL);
++        pthread_mutex_lock(&tml_glbin_queue_mutex);
++        tml_glbin_worker_stop = 0;
++        pthread_mutex_unlock(&tml_glbin_queue_mutex);
++    }
++}
++
+ static void tml_save_program_binary(GLuint program, const char *path)
+ {
+     GLint binLen = 0;
+@@ -1161,14 +1261,10 @@ static void tml_save_program_binary(GLuint program, const char *path)
+
+     while (ctx->glGetError() != GL_NO_ERROR) {}
+     ctx->glGetProgramBinary(program, (GLsizei) binLen, &actualLen, &format, data);
+-    if (ctx->glGetError() != GL_NO_ERROR || actualLen <= 0 || actualLen > binLen)
+-    {
+-        Free(data);
+-        return;
+-    }
+-
+-    n = snprintf(tmpPath, sizeof (tmpPath), "%s.tmp", path);
+-    if (n <= 0 || (size_t) n >= sizeof (tmpPath))
++    if (ctx->glGetError() != GL_NO_ERROR ||
++        actualLen <= 0 ||
++        actualLen > binLen ||
++        !tml_is_supported_program_binary_format(format))
+     {
+         Free(data);
+         return;
+@@ -1180,44 +1276,104 @@ static void tml_save_program_binary(GLuint program, const char *path)
+     header.payloadHash = tml_fnv1a_32(data, (size_t) actualLen);
+     header.driverHash = ctx->program_cache_driver_hash;
+
+-    /* Offload .glbin disk write to a detached worker so the GL thread never stalls on flash I/O. */
+-    if (__sync_add_and_fetch(&tml_glbin_inflight_count, 1) <= 16)
++    /* Offload .glbin disk writes and periodic pruning to a single bounded background worker. */
+     {
+         size_t pathLen = strlen(path);
+-        size_t tmpLen = strlen(tmpPath);
+-        if (pathLen < 600 && tmpLen < 640)
++        size_t dirLen = strlen(ctx->program_cache_dir);
++        int workerUnavailable = 0;
++        if (pathLen < sizeof (((TmlGlBinWriteJob *) 0)->path) &&
++            dirLen < sizeof (((TmlGlBinWriteJob *) 0)->dirPath))
+         {
+-            TmlGlBinWriteJob *job = (TmlGlBinWriteJob *) malloc(sizeof(TmlGlBinWriteJob));
++            TmlGlBinWriteJob *job = (TmlGlBinWriteJob *) malloc(sizeof (TmlGlBinWriteJob));
+             void *copy = job ? malloc((size_t) actualLen) : NULL;
+             if (job && copy)
+             {
++                int queued = 0;
+                 job->header = header;
++                memcpy(job->dirPath, ctx->program_cache_dir, dirLen + 1);
+                 memcpy(job->path, path, pathLen + 1);
+-                snprintf(job->tmpPath, sizeof(job->tmpPath), "%s.%u.tmp", path, (unsigned int) __sync_add_and_fetch(&tml_glbin_tmp_seq, 1));
+                 memcpy(copy, data, (size_t) actualLen);
+                 job->data = copy;
+                 job->len = (size_t) actualLen;
+-                Free(data);
+-                pthread_t th;
+-                pthread_attr_t attr;
+-                pthread_attr_init(&attr);
+-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+-                if (pthread_create(&th, &attr, tml_glbin_write_worker, job) == 0)
++                job->next = NULL;
++
++                pthread_mutex_lock(&tml_glbin_queue_mutex);
++                if (!tml_glbin_worker_stop &&
++                    tml_glbin_queue_count < TML_GLBIN_QUEUE_MAX_JOBS &&
++                    tml_glbin_queue_bytes + job->len <= TML_GLBIN_QUEUE_MAX_BYTES)
++                {
++                    unsigned int seq = ++tml_glbin_tmp_seq;
++                    int tn = snprintf(
++                        job->tmpPath,
++                        sizeof (job->tmpPath),
++                        "%s.%d.%u.tmp",
++                        path,
++                        (int) getpid(),
++                        seq
++                    );
++                    if (tn > 0 && (size_t) tn < sizeof (job->tmpPath))
++                    {
++                        if (!tml_glbin_worker_started)
++                        {
++                            if (pthread_create(&tml_glbin_worker_thread, NULL, tml_glbin_write_worker, NULL) == 0)
++                            {
++                                tml_glbin_worker_started = 1;
++                            }
++                            else
++                            {
++                                workerUnavailable = 1;
++                            }
++                        }
++                        if (tml_glbin_worker_started)
++                        {
++                            if (tml_glbin_queue_tail != NULL)
++                                tml_glbin_queue_tail->next = job;
++                            else
++                                tml_glbin_queue_head = job;
++                            tml_glbin_queue_tail = job;
++                            tml_glbin_queue_count++;
++                            tml_glbin_queue_bytes += job->len;
++                            pthread_cond_signal(&tml_glbin_queue_cond);
++                            queued = 1;
++                        }
++                    }
++                }
++                pthread_mutex_unlock(&tml_glbin_queue_mutex);
++
++                if (queued)
+                 {
+-                    pthread_attr_destroy(&attr);
++                    Free(data);
+                     return;
+                 }
+-                pthread_attr_destroy(&attr);
+                 free(copy);
+                 free(job);
+-                __sync_sub_and_fetch(&tml_glbin_inflight_count, 1);
++                if (!workerUnavailable)
++                {
++                    Free(data);
++                    return;
++                }
++            }
++            else
++            {
++                free(copy);
++                free(job);
++                Free(data);
+                 return;
+             }
+-            free(copy);
+-            free(job);
+         }
++        else
++        {
++            Free(data);
++            return;
++        }
++    }
++
++    n = snprintf(tmpPath, sizeof (tmpPath), "%s.tmp", path);
++    if (n <= 0 || (size_t) n >= sizeof (tmpPath))
++    {
++        Free(data);
++        return;
+     }
+-    __sync_sub_and_fetch(&tml_glbin_inflight_count, 1);
+
+     fp = fopen(tmpPath, "wb");
+     if (fp != NULL)
+@@ -2379,6 +2535,14 @@ void MOJOSHADER_glDisableProgramCache(MOJOSHADER_glContext *context)
+     context->program_cache_enabled = 0;
+ }
+
++void MOJOSHADER_glRestoreBoundProgram(void)
++{
++    if (ctx != NULL && ctx->profileUseProgram != NULL)
++    {
++        ctx->profileUseProgram(ctx->bound_program);
++    }
++}
++
+ void MOJOSHADER_glMakeContextCurrent(MOJOSHADER_glContext *_ctx)
+ {
+     ctx = _ctx;
+@@ -3598,6 +3762,15 @@ void MOJOSHADER_glDestroyContext(MOJOSHADER_glContext *_ctx)
+ {
+     MOJOSHADER_glContext *current_ctx = ctx;
+     ctx = _ctx;
++#ifdef __ANDROID__
++    tml_glbin_shutdown_writer();
++    if (ctx->program_binary_formats != NULL)
++    {
++        Free(ctx->program_binary_formats);
++        ctx->program_binary_formats = NULL;
++        ctx->program_binary_format_count = 0;
++    }
++#endif
+     MOJOSHADER_glBindProgram(NULL);
+     if (ctx->linker_cache)
+         hash_destroy(ctx->linker_cache, ctx);
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 6829945..7271185 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -34,6 +34,7 @@
+ extern void MOJOSHADER_glDisableProgramCache(MOJOSHADER_glContext *context);
+ #endif
+ #endif
++extern void MOJOSHADER_glRestoreBoundProgram(void);
+
+ #ifdef USE_SDL3
+ #include <SDL3/SDL.h>
+@@ -58,6 +59,7 @@ static inline SDL_threadID SDL_GetCurrentThreadID()
+ #include "astc_texture.h"
+
+ #define TML_GL_COMPRESSED_RGBA_ASTC_6x6 0x93B4
++#define TML_GL_MAX_TEXTURE_SIZE 0x0D33
+ #define TML_GL_FRAGMENT_SHADER 0x8B30
+ #define TML_GL_VERTEX_SHADER 0x8B31
+ #define TML_GL_COMPILE_STATUS 0x8B81
+@@ -229,6 +231,8 @@ typedef struct OpenGLRenderer /* Cast from FNA3D_Renderer* */
+ 	SDL_GLContext context;
+ 	uint8_t useES3;
+ 	uint8_t useCoreProfile;
++	uint8_t noErrorContext;
++	GLint maxTextureSize;
+
+ 	/* FIXME: https://github.com/KhronosGroup/EGL-Registry/pull/113 */
+ 	uint8_t isEGL;
+@@ -1828,12 +1832,14 @@ static uint8_t TmlOpenGL_EnsureCasProgram(OpenGLRenderer *renderer)
+ static uint8_t TmlOpenGL_PresentCas(
+ 	OpenGLRenderer *renderer,
+ 	int32_t srcX, int32_t srcY, int32_t srcX1, int32_t srcY1,
+-	int32_t dstX, int32_t dstY, int32_t dstX1, int32_t dstY1
++	int32_t dstX, int32_t dstY, int32_t dstX1, int32_t dstY1,
++	int32_t drawableW, int32_t drawableH
+ ) {
+ 	const int32_t srcW = srcX1 - srcX;
+ 	const int32_t srcH = srcY1 - srcY;
+ 	const int32_t dstW = dstX1 - dstX;
+ 	const int32_t dstH = dstY1 - dstY;
++	const uint8_t prevSrgb = renderer->srgbEnabled;
+ 	if (!renderer->backbufferCasEnabled ||
+ 		renderer->backbuffer->multiSampleCount != 0 ||
+ 		renderer->backbuffer->opengl.texture == 0 ||
+@@ -1849,19 +1855,32 @@ static uint8_t TmlOpenGL_PresentCas(
+ 		return 0;
+ 	}
+
+-	GLint prevProgram = 0;
+-	GLint prevActiveTex = GL_TEXTURE0;
+-	renderer->glGetIntegerv(TML_GL_CURRENT_PROGRAM, &prevProgram);
+-	renderer->glGetIntegerv(TML_GL_ACTIVE_TEXTURE, &prevActiveTex);
+-
++	ApplySRGBFlag(renderer, renderer->backbuffer->isSrgb);
+ 	if (renderer->alphaBlendEnable) renderer->glDisable(GL_BLEND);
+ 	if (renderer->zEnable) renderer->glDisable(GL_DEPTH_TEST);
+ 	if (renderer->stencilEnable) renderer->glDisable(GL_STENCIL_TEST);
+ 	if (renderer->cullFrontFace != FNA3D_CULLMODE_NONE) renderer->glDisable(GL_CULL_FACE);
+ 	if (renderer->colorWriteEnable != FNA3D_COLORWRITECHANNELS_ALL) renderer->glColorMask(1, 1, 1, 1);
+
++	/* Clear letterbox margins when the destination rect does not fill the window surface. */
++	if (dstX > 0 || dstY > 0 || dstX1 < drawableW || dstY1 < drawableH)
++	{
++		if (renderer->currentClearColor.x != 0.0f ||
++			renderer->currentClearColor.y != 0.0f ||
++			renderer->currentClearColor.z != 0.0f ||
++			renderer->currentClearColor.w != 1.0f)
++		{
++			renderer->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++			renderer->currentClearColor.x = 0.0f;
++			renderer->currentClearColor.y = 0.0f;
++			renderer->currentClearColor.z = 0.0f;
++			renderer->currentClearColor.w = 1.0f;
++		}
++		renderer->glClear(GL_COLOR_BUFFER_BIT);
++	}
++
+ 	renderer->glViewport(dstX, dstY, dstW, dstH);
+-	renderer->glActiveTexture(GL_TEXTURE0);
++	/* FNA3D keeps GL_TEXTURE0 active between API calls. */
+ 	if (renderer->supports_SamplerObjects)
+ 	{
+ 		renderer->glBindSampler(0, 0);
+@@ -1905,9 +1924,13 @@ static uint8_t TmlOpenGL_PresentCas(
+ 	renderer->glDrawArrays(GL_TRIANGLES, 0, 3);
+
+ 	/* Restore GL state cleanly so MojoShader and FNA state caches stay exact */
+-	renderer->tmlGlUseProgram((GLuint) prevProgram);
++	MOJOSHADER_glRestoreBoundProgram();
+ 	if (renderer->textures[0] != NULL)
+ 	{
++		if (renderer->textures[0]->target != GL_TEXTURE_2D)
++		{
++			renderer->glBindTexture(GL_TEXTURE_2D, 0);
++		}
+ 		renderer->glBindTexture(renderer->textures[0]->target, renderer->textures[0]->handle);
+ 	}
+ 	else
+@@ -1918,7 +1941,6 @@ static uint8_t TmlOpenGL_PresentCas(
+ 	{
+ 		renderer->glBindSampler(0, renderer->boundSamplers[0]->handle);
+ 	}
+-	renderer->glActiveTexture((GLenum) prevActiveTex);
+ 	renderer->glViewport(
+ 		renderer->viewport.x,
+ 		renderer->viewport.y,
+@@ -1938,6 +1960,7 @@ static uint8_t TmlOpenGL_PresentCas(
+ 	if (renderer->zEnable) renderer->glEnable(GL_DEPTH_TEST);
+ 	if (renderer->stencilEnable) renderer->glEnable(GL_STENCIL_TEST);
+ 	if (renderer->cullFrontFace != FNA3D_CULLMODE_NONE) renderer->glEnable(GL_CULL_FACE);
++	ApplySRGBFlag(renderer, prevSrgb);
+ 	return 1;
+ }
+
+@@ -1949,6 +1972,7 @@ static void OPENGL_SwapBuffers(
+ ) {
+ 	int32_t srcX, srcY, srcW, srcH;
+ 	int32_t dstX, dstY, dstW, dstH;
++	int32_t drawableW, drawableH;
+ 	uint64_t perfFrequency;
+ 	uint64_t swapStart;
+ 	uint64_t swapEnd;
+@@ -1982,6 +2006,13 @@ static void OPENGL_SwapBuffers(
+ 			dstY = destinationRectangle->y;
+ 			dstW = destinationRectangle->w;
+ 			dstH = destinationRectangle->h;
++			drawableW = dstW;
++			drawableH = dstH;
++			SDL_GetWindowSizeInPixels(
++				(SDL_Window*) overrideWindowHandle,
++				&drawableW,
++				&drawableH
++			);
+ 		}
+ 		else
+ 		{
+@@ -1992,6 +2023,8 @@ static void OPENGL_SwapBuffers(
+ 				&dstW,
+ 				&dstH
+ 			);
++			drawableW = dstW;
++			drawableH = dstH;
+ 		}
+
+ 		if (renderer->scissorTestEnable)
+@@ -2064,7 +2097,7 @@ static void OPENGL_SwapBuffers(
+ 		}
+ 		BindDrawFramebuffer(renderer, renderer->realBackbufferFBO);
+
+-		if (!TmlOpenGL_PresentCas(renderer, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH))
++		if (!TmlOpenGL_PresentCas(renderer, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, drawableW, drawableH))
+ 		{
+ 			renderer->glBlitFramebuffer(
+ 				srcX, srcY, srcW, srcH,
+@@ -3648,12 +3681,82 @@ static void OPENGL_SetRenderTargets(
+ 	int32_t i;
+ 	GLuint handle;
+
++	const uint8_t prevRenderTargetBound = renderer->renderTargetBound;
++	const GLuint prevColorFramebuffer = renderer->boundColorFramebuffer;
++
+ 	if (renderer->perfDiagnosticsEnabled)
+ 	{
+ 		renderer->perfSetRenderTargetCalls += 1;
+ 		renderer->perfTotalSetRenderTargetCalls += 1;
+ 	}
+
++	/* Rebinding the currently active target set must not invalidate its live contents. */
++	if (renderer->useES3 && numRenderTargets == 1 && depthStencilBuffer == NULL &&
++		renderTargets[0].type == FNA3D_RENDERTARGET_TYPE_2D && renderTargets[0].colorBuffer == NULL &&
++		renderTargets[0].multiSampleCount <= 1)
++	{
++		OpenGLTexture *color = (OpenGLTexture*) renderTargets[0].texture;
++		if (prevRenderTargetBound &&
++			prevColorFramebuffer != 0 &&
++			prevColorFramebuffer == color->colorFramebuffer &&
++			renderer->currentDrawFramebuffer == prevColorFramebuffer &&
++			renderer->currentReadFramebuffer == prevColorFramebuffer)
++		{
++			renderer->boundTargetPreservesContents = preserveTargetContents ? 1 : 0;
++			ApplySRGBFlag(renderer, color->format == FNA3D_SURFACEFORMAT_COLORSRGB_EXT);
++			return;
++		}
++	}
++	else if (prevRenderTargetBound &&
++		prevColorFramebuffer == 0 &&
++		numRenderTargets > 0 &&
++		numRenderTargets == renderer->currentDrawBuffers &&
++		renderer->currentDrawFramebuffer == renderer->targetFramebuffer &&
++		renderer->currentReadFramebuffer == renderer->targetFramebuffer)
++	{
++		const GLuint newDepthHandle = depthStencilBuffer != NULL ? rb->handle : 0;
++		if (newDepthHandle != UINT32_MAX &&
++			newDepthHandle == renderer->currentRenderbuffer &&
++			(newDepthHandle == 0 || depthFormat == renderer->currentDepthStencilFormat))
++		{
++			uint8_t sameShared = 1;
++			uint8_t sharedSrgb = 0;
++			for (i = 0; i < numRenderTargets; i += 1)
++			{
++				GLuint attHandle;
++				GLenum attType;
++				rt = &renderTargets[i];
++				if (rt->colorBuffer != NULL)
++				{
++					attHandle = ((OpenGLRenderbuffer*) rt->colorBuffer)->handle;
++					attType = GL_RENDERBUFFER;
++					sharedSrgb |= (((OpenGLRenderbuffer*) rt->colorBuffer)->format == FNA3D_SURFACEFORMAT_COLORSRGB_EXT);
++				}
++				else
++				{
++					attHandle = ((OpenGLTexture*) rt->texture)->handle;
++					attType = (rt->type == FNA3D_RENDERTARGET_TYPE_2D) ?
++						GL_TEXTURE_2D :
++						(GL_TEXTURE_CUBE_MAP_POSITIVE_X + rt->cube.face);
++					sharedSrgb |= (((OpenGLTexture*) rt->texture)->format == FNA3D_SURFACEFORMAT_COLORSRGB_EXT);
++				}
++				if (attHandle == UINT32_MAX ||
++					attHandle != renderer->currentAttachments[i] ||
++					attType != renderer->currentAttachmentTypes[i])
++				{
++					sameShared = 0;
++					break;
++				}
++			}
++			if (sameShared)
++			{
++				renderer->boundTargetPreservesContents = preserveTargetContents ? 1 : 0;
++				ApplySRGBFlag(renderer, sharedSrgb);
++				return;
++			}
++		}
++	}
++
+ 	OPENGL_INTERNAL_DiscardOutgoingDepth(renderer);
+
+ 	renderer->boundColorFramebuffer = 0;
+@@ -4043,6 +4146,10 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				);
+ 				if (renderer->textures[0] != NULL)
+ 				{
++					if (renderer->textures[0]->target != GL_TEXTURE_2D)
++					{
++						renderer->glBindTexture(GL_TEXTURE_2D, 0);
++					}
+ 					renderer->glBindTexture(renderer->textures[0]->target, renderer->textures[0]->handle);
+ 				}
+ 				else
+@@ -4240,6 +4347,10 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				);
+ 				if (renderer->textures[0] != NULL)
+ 				{
++					if (renderer->textures[0]->target != GL_TEXTURE_2D)
++					{
++						renderer->glBindTexture(GL_TEXTURE_2D, 0);
++					}
+ 					renderer->glBindTexture(renderer->textures[0]->target, renderer->textures[0]->handle);
+ 				}
+ 				else
+@@ -5079,20 +5190,35 @@ static uint8_t TryUploadAstc(
+ ) {
+ 	uint8_t *blocks;
+ 	size_t blockSize;
++	size_t expectedBlockSize;
++	int32_t width = texture->twod.width;
++	int32_t height = texture->twod.height;
++	if (width <= 0 || height <= 0 ||
++		(renderer->maxTextureSize > 0 && (width > renderer->maxTextureSize || height > renderer->maxTextureSize)))
++	{
++		return 0;
++	}
++	expectedBlockSize = (size_t) ((width + 5) / 6) * (size_t) ((height + 5) / 6) * 16u;
+ 	TmlAstcOriginal *original = TmlAstc_Encode(
+-		renderer->astcEncoder, texture->twod.width, texture->twod.height, rgba, size,
++		renderer->astcEncoder, width, height, rgba, size,
+ 		&blocks, &blockSize
+ 	);
+ 	if (!original) return 0;
++	if (!blocks || blockSize != expectedBlockSize)
++	{
++		TmlAstc_FreeBlocks(blocks);
++		TmlAstc_FreeOriginal(original);
++		return 0;
++	}
+
+-	if (!renderer->loggedAstcUpload)
++	if (!renderer->noErrorContext && !renderer->loggedAstcUpload)
+ 	{
+ 		for (int i = 0; i < 8 && renderer->astcGetError() != 0; ++i) {}
+ 	}
+ 	renderer->glCompressedTexImage2D(GL_TEXTURE_2D, 0, TML_GL_COMPRESSED_RGBA_ASTC_6x6,
+-		texture->twod.width, texture->twod.height, 0, (GLsizei) blockSize, blocks);
++		width, height, 0, (GLsizei) blockSize, blocks);
+ 	TmlAstc_FreeBlocks(blocks);
+-	if (!renderer->loggedAstcUpload && renderer->astcGetError() != 0)
++	if (!renderer->noErrorContext && !renderer->loggedAstcUpload && renderer->astcGetError() != 0)
+ 	{
+ 		TmlAstc_FreeOriginal(original);
+ 		return 0;
+@@ -5110,8 +5236,13 @@ static uint8_t RestoreWritableTexture(
+ 	OpenGLRenderer *renderer, OpenGLTexture *texture, const void *completeReplacement
+ ) {
+ 	int32_t width = texture->twod.width, height = texture->twod.height;
+-	size_t size = (size_t) width * height * 4;
++	size_t size;
+ 	void *original = NULL;
++	if (width <= 0 || height <= 0)
++	{
++		return 0;
++	}
++	size = (size_t) width * (size_t) height * 4u;
+ 	if (!completeReplacement)
+ 	{
+ 		original = SDL_malloc(size);
+@@ -5121,11 +5252,14 @@ static uint8_t RestoreWritableTexture(
+ 			return 0;
+ 		}
+ 	}
+-	for (int i = 0; i < 8 && renderer->astcGetError() != 0; ++i) {}
++	if (!renderer->noErrorContext)
++	{
++		for (int i = 0; i < 8 && renderer->astcGetError() != 0; ++i) {}
++	}
+ 	renderer->glTexImage2D(GL_TEXTURE_2D, 0, XNAToGL_TextureInternalFormat[FNA3D_SURFACEFORMAT_COLOR],
+ 		width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, completeReplacement ? completeReplacement : original);
+ 	SDL_free(original);
+-	if (renderer->astcGetError() != 0) return 0;
++	if (!renderer->noErrorContext && renderer->astcGetError() != 0) return 0;
+ 	TmlAstc_FreeOriginal(texture->astcOriginal);
+ 	texture->astcOriginal = NULL;
+ 	return 1;
+@@ -8126,13 +8260,20 @@ FNA3D_Device* OPENGL_CreateDevice(
+
+ 	renderer->astcEncoder = NULL;
+ 	renderer->loggedAstcUpload = 0;
++	{
++		int noErrorAttr = 0;
++		SDL_GL_GetAttribute(SDL_GL_CONTEXT_NO_ERROR, &noErrorAttr);
++		renderer->noErrorContext = (noErrorAttr != 0 && SDL_GL_ExtensionSupported("GL_KHR_no_error")) ? 1 : 0;
++	}
++	renderer->maxTextureSize = 0;
++	renderer->glGetIntegerv(TML_GL_MAX_TEXTURE_SIZE, &renderer->maxTextureSize);
+ 	if (SDL_GetHintBoolean("TML_TEXTURE_MEMORY_SAVING", 0))
+ 	{
+ 		if (SDL_GL_ExtensionSupported("GL_KHR_texture_compression_astc_ldr") ||
+ 			SDL_GL_ExtensionSupported("GL_KHR_texture_compression_astc_hdr"))
+ 		{
+ 			renderer->astcGetError = (TmlGetGlError) SDL_GL_GetProcAddress("glGetError");
+-			if (renderer->astcGetError)
++			if (renderer->astcGetError || renderer->noErrorContext)
+ 				renderer->astcEncoder = TmlAstc_CreateEncoder(SDL_GetHint("TML_ASTC_CACHE"), SDL_GetHintBoolean("TML_ASTC_ORIGINALS_ON_DISK", 0));
+ 		}
+ 		FNA3D_LogInfo(renderer->astcEncoder ? "Texture memory saving: OpenGL ASTC enabled" :

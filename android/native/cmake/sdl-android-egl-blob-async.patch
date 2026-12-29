@@ -1,0 +1,488 @@
+diff --git a/src/video/SDL_egl.c b/src/video/SDL_egl.c
+index 17e60ab..4909a58 100644
+--- a/src/video/SDL_egl.c
++++ b/src/video/SDL_egl.c
+@@ -295,6 +295,10 @@ SDL_FunctionPointer SDL_EGL_GetProcAddressInternal(SDL_VideoDevice *_this, const
+     return result;
+ }
+
++#ifdef SDL_PLATFORM_ANDROID
++static void tml_egl_flush_and_stop_blob_writer(void);
++#endif
++
+ void SDL_EGL_UnloadLibrary(SDL_VideoDevice *_this)
+ {
+     if (_this->egl_data) {
+@@ -302,6 +306,9 @@ void SDL_EGL_UnloadLibrary(SDL_VideoDevice *_this)
+             _this->egl_data->eglTerminate(_this->egl_data->egl_display);
+             _this->egl_data->egl_display = NULL;
+         }
++#ifdef SDL_PLATFORM_ANDROID
++        tml_egl_flush_and_stop_blob_writer();
++#endif
+
+         if (_this->egl_data->egl_dll_handle) {
+             SDL_UnloadObject(_this->egl_data->egl_dll_handle);
+@@ -535,6 +542,7 @@ static void SDL_EGL_GetVersion(SDL_VideoDevice *_this)
+ #include <sys/stat.h>
+ #include <dirent.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <time.h>
+@@ -548,6 +556,8 @@ typedef void (*PFNEGLSETBLOBCACHEFUNCSANDROIDPROC)(EGLDisplay dpy, EGLSetBlobFun
+ #endif
+
+ #define TML_EGL_BLOB_MAX_FILES 2048
++#define TML_EGL_BLOB_QUEUE_MAX_ITEMS 64
++#define TML_EGL_BLOB_QUEUE_MAX_BYTES (16u * 1024u * 1024u)
+
+ static char tml_egl_blob_dir[512];
+ static SDL_Mutex *tml_egl_blob_mutex = NULL;
+@@ -564,10 +574,33 @@ typedef struct {
+     time_t modified;
+ } TmlEglBlob;
+
++typedef struct TmlEglBlobWriteJob {
++    char dir[512];
++    char name[42];
++    char path[640];
++    char tmpPath[680];
++    void *key;
++    Uint32 keySize;
++    void *value;
++    Uint32 valueSize;
++    struct TmlEglBlobWriteJob *next;
++} TmlEglBlobWriteJob;
++
+ static TmlEglBlob tml_egl_blobs[TML_EGL_BLOB_MAX_FILES];
+ static Uint64 tml_egl_blob_bytes;
+ static Uint64 tml_egl_blob_order;
+
++static pthread_mutex_t tml_egl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t tml_egl_queue_cond = PTHREAD_COND_INITIALIZER;
++static TmlEglBlobWriteJob *tml_egl_queue_head = NULL;
++static TmlEglBlobWriteJob *tml_egl_queue_tail = NULL;
++static TmlEglBlobWriteJob *tml_egl_active_job = NULL;
++static int tml_egl_queue_count = 0;
++static size_t tml_egl_queue_bytes = 0;
++static bool tml_egl_worker_started = false;
++static bool tml_egl_worker_stop = false;
++static pthread_t tml_egl_worker_thread;
++
+ static int tml_egl_find_blob(const char *name)
+ {
+     // Keep the index sorted so hits and misses take at most 12 comparisons.
+@@ -701,70 +734,321 @@ static Uint64 tml_egl_fnv64(Uint64 h, const void *data, size_t len)
+     return h;
+ }
+
+-static bool tml_egl_blob_path(const void *key, EGLsizeiANDROID keySize, char *out, size_t outSize)
++static bool tml_egl_blob_path_from_dir(
++    const char *dir,
++    const void *key,
++    EGLsizeiANDROID keySize,
++    char *out,
++    size_t outSize,
++    char *nameOut,
++    size_t nameOutSize)
+ {
+-    if (!tml_egl_blob_dir[0] || !key || keySize <= 0 || keySize > (256 * 1024)) {
++    if (!dir || !dir[0] || !key || keySize <= 0 || keySize > (256 * 1024)) {
+         return false;
+     }
+     Uint64 h1 = tml_egl_fnv64(14695981039346656037ULL, key, (size_t)keySize);
+     Uint64 h2 = tml_egl_fnv64(0x9e3779b97f4a7c15ULL ^ (Uint64)keySize, key, (size_t)keySize);
+-    int n = SDL_snprintf(out, outSize, "%s/%016llx-%016llx.eglblob",
+-                         tml_egl_blob_dir,
+-                         (unsigned long long)h1,
+-                         (unsigned long long)h2);
++    int nameLen = SDL_snprintf(nameOut, nameOutSize, "%016llx-%016llx.eglblob",
++                               (unsigned long long)h1,
++                               (unsigned long long)h2);
++    if (nameLen <= 0 || (size_t)nameLen >= nameOutSize) {
++        return false;
++    }
++    int n = SDL_snprintf(out, outSize, "%s/%s", dir, nameOut);
+     return n > 0 && (size_t)n < outSize;
+ }
+
++static void tml_egl_write_blob_sync(
++    const char *dir,
++    const char *name,
++    const char *path,
++    const char *tmpPath,
++    const void *key,
++    Uint32 ks,
++    const void *value,
++    Uint32 vs)
++{
++    FILE *fp = fopen(tmpPath, "wb");
++    if (!fp) {
++        return;
++    }
++    Uint32 magic = 0x424C4745u; // 'EGLB'
++    bool ok = fwrite(&magic, 4, 1, fp) == 1 &&
++              fwrite(&ks, 4, 1, fp) == 1 &&
++              fwrite(&vs, 4, 1, fp) == 1 &&
++              fwrite(key, 1, (size_t)ks, fp) == (size_t)ks &&
++              fwrite(value, 1, (size_t)vs, fp) == (size_t)vs;
++    if (fclose(fp) == 0 && ok) {
++        const Uint64 size = 12 + (Uint64)ks + (Uint64)vs;
++        SDL_LockMutex(tml_egl_blob_mutex);
++        bool committed = tml_egl_blob_dir[0] &&
++                         SDL_strcmp(dir, tml_egl_blob_dir) == 0 &&
++                         tml_egl_make_room(name, size) &&
++                         rename(tmpPath, path) == 0;
++        if (committed) {
++            tml_egl_record_blob(name, size, time(NULL), ++tml_egl_blob_order);
++        }
++        SDL_UnlockMutex(tml_egl_blob_mutex);
++        if (!committed) {
++            remove(tmpPath);
++        }
++    } else {
++        remove(tmpPath);
++    }
++}
++
++static void *tml_egl_blob_writer_thread(void *arg)
++{
++    (void)arg;
++    for (;;) {
++        TmlEglBlobWriteJob *job = NULL;
++        pthread_mutex_lock(&tml_egl_queue_mutex);
++        while (tml_egl_queue_head == NULL && !tml_egl_worker_stop) {
++            pthread_cond_wait(&tml_egl_queue_cond, &tml_egl_queue_mutex);
++        }
++        if (tml_egl_queue_head == NULL && tml_egl_worker_stop) {
++            pthread_mutex_unlock(&tml_egl_queue_mutex);
++            break;
++        }
++        job = tml_egl_queue_head;
++        tml_egl_queue_head = job->next;
++        if (tml_egl_queue_head == NULL) {
++            tml_egl_queue_tail = NULL;
++        }
++        job->next = NULL;
++        tml_egl_active_job = job;
++        pthread_mutex_unlock(&tml_egl_queue_mutex);
++
++        tml_egl_write_blob_sync(job->dir, job->name, job->path, job->tmpPath,
++                                job->key, job->keySize, job->value, job->valueSize);
++
++        pthread_mutex_lock(&tml_egl_queue_mutex);
++        tml_egl_active_job = NULL;
++        tml_egl_queue_count--;
++        {
++            const size_t payload = (size_t)job->keySize + (size_t)job->valueSize;
++            tml_egl_queue_bytes = tml_egl_queue_bytes > payload ? (tml_egl_queue_bytes - payload) : 0;
++        }
++        pthread_mutex_unlock(&tml_egl_queue_mutex);
++
++        SDL_free(job->key);
++        SDL_free(job->value);
++        SDL_free(job);
++    }
++    return NULL;
++}
++
++static void tml_egl_flush_and_stop_blob_writer(void)
++{
++    pthread_t th;
++    bool joinNeeded = false;
++    pthread_mutex_lock(&tml_egl_queue_mutex);
++    if (tml_egl_worker_started) {
++        tml_egl_worker_stop = true;
++        pthread_cond_broadcast(&tml_egl_queue_cond);
++        th = tml_egl_worker_thread;
++        tml_egl_worker_started = false;
++        joinNeeded = true;
++    }
++    pthread_mutex_unlock(&tml_egl_queue_mutex);
++    if (joinNeeded) {
++        pthread_join(th, NULL);
++        pthread_mutex_lock(&tml_egl_queue_mutex);
++        tml_egl_worker_stop = false;
++        pthread_mutex_unlock(&tml_egl_queue_mutex);
++    }
++}
++
+ static void tml_egl_set_blob(const void *key, EGLsizeiANDROID keySize, const void *value, EGLsizeiANDROID valueSize)
+ {
++    char dir[512];
++    char name[42];
+     char path[640];
+     char tmpPath[680];
+-    if (!value || valueSize <= 0 || valueSize > (4 * 1024 * 1024)) {
++    unsigned int seq;
++    if (!tml_egl_blob_mutex || !key || keySize <= 0 || keySize > (256 * 1024) ||
++        !value || valueSize <= 0 || valueSize > (4 * 1024 * 1024)) {
+         return;
+     }
+     SDL_LockMutex(tml_egl_blob_mutex);
+-    if (!tml_egl_blob_path(key, keySize, path, sizeof(path))) {
+-        SDL_UnlockMutex(tml_egl_blob_mutex);
++    SDL_strlcpy(dir, tml_egl_blob_dir, sizeof(dir));
++    seq = ++tml_egl_blob_tmp_seq;
++    SDL_UnlockMutex(tml_egl_blob_mutex);
++
++    if (!tml_egl_blob_path_from_dir(dir, key, keySize, path, sizeof(path), name, sizeof(name))) {
+         return;
+     }
+-    const char *name = path + SDL_strlen(tml_egl_blob_dir) + 1;
+-    unsigned int seq = ++tml_egl_blob_tmp_seq;
+-    if (SDL_snprintf(tmpPath, sizeof(tmpPath), "%s.%d.%u.tmp", path, (int)getpid(), seq) <= 0) {
+-        SDL_UnlockMutex(tml_egl_blob_mutex);
++    int tn = SDL_snprintf(tmpPath, sizeof(tmpPath), "%s.%d.%u.tmp", path, (int)getpid(), seq);
++    if (tn <= 0 || (size_t)tn >= sizeof(tmpPath)) {
+         return;
+     }
+-    FILE *fp = fopen(tmpPath, "wb");
+-    if (fp) {
+-        Uint32 magic = 0x424C4745u; // 'EGLB'
+-        Uint32 ks = (Uint32)keySize;
+-        Uint32 vs = (Uint32)valueSize;
+-        bool ok = fwrite(&magic, 4, 1, fp) == 1 &&
+-                  fwrite(&ks, 4, 1, fp) == 1 &&
+-                  fwrite(&vs, 4, 1, fp) == 1 &&
+-                  fwrite(key, 1, (size_t)ks, fp) == (size_t)ks &&
+-                  fwrite(value, 1, (size_t)vs, fp) == (size_t)vs;
+-        if (fclose(fp) == 0 && ok) {
+-            const Uint64 size = 12 + ks + vs;
+-            if (tml_egl_make_room(name, size) && rename(tmpPath, path) == 0) {
+-                tml_egl_record_blob(name, size, time(NULL), ++tml_egl_blob_order);
++
++    TmlEglBlobWriteJob *job = (TmlEglBlobWriteJob *)SDL_malloc(sizeof(TmlEglBlobWriteJob));
++    void *keyCopy = job ? SDL_malloc((size_t)keySize) : NULL;
++    void *valCopy = keyCopy ? SDL_malloc((size_t)valueSize) : NULL;
++    if (!job || !keyCopy || !valCopy) {
++        SDL_free(valCopy);
++        SDL_free(keyCopy);
++        SDL_free(job);
++        return;
++    }
++    SDL_strlcpy(job->dir, dir, sizeof(job->dir));
++    SDL_memcpy(job->name, name, sizeof(job->name));
++    SDL_strlcpy(job->path, path, sizeof(job->path));
++    SDL_strlcpy(job->tmpPath, tmpPath, sizeof(job->tmpPath));
++    SDL_memcpy(keyCopy, key, (size_t)keySize);
++    SDL_memcpy(valCopy, value, (size_t)valueSize);
++    job->key = keyCopy;
++    job->keySize = (Uint32)keySize;
++    job->value = valCopy;
++    job->valueSize = (Uint32)valueSize;
++    job->next = NULL;
++
++    bool queued = false;
++    bool workerUnavailable = false;
++    void *replacedVal = NULL;
++    TmlEglBlobWriteJob *droppedExisting = NULL;
++
++    pthread_mutex_lock(&tml_egl_queue_mutex);
++    if (!tml_egl_worker_stop) {
++        TmlEglBlobWriteJob *prev = NULL;
++        TmlEglBlobWriteJob *existing = NULL;
++        for (TmlEglBlobWriteJob *it = tml_egl_queue_head; it != NULL; prev = it, it = it->next) {
++            if (SDL_strcmp(it->dir, dir) == 0 &&
++                SDL_strcmp(it->name, name) == 0 &&
++                it->keySize == (Uint32)keySize &&
++                SDL_memcmp(it->key, keyCopy, (size_t)keySize) == 0) {
++                existing = it;
++                break;
++            }
++        }
++        if (existing) {
++            const size_t updatedBytes = tml_egl_queue_bytes - (size_t)existing->valueSize + (size_t)valueSize;
++            if (updatedBytes <= TML_EGL_BLOB_QUEUE_MAX_BYTES) {
++                replacedVal = existing->value;
++                existing->value = valCopy;
++                existing->valueSize = (Uint32)valueSize;
++                SDL_strlcpy(existing->tmpPath, tmpPath, sizeof(existing->tmpPath));
++                tml_egl_queue_bytes = updatedBytes;
++                valCopy = NULL;
++                queued = true;
+             } else {
+-                remove(tmpPath);
++                // Drop the superseded queued write so stale data is never flushed later.
++                if (prev) {
++                    prev->next = existing->next;
++                } else {
++                    tml_egl_queue_head = existing->next;
++                }
++                if (tml_egl_queue_tail == existing) {
++                    tml_egl_queue_tail = prev;
++                }
++                existing->next = NULL;
++                tml_egl_queue_count--;
++                {
++                    const size_t oldPayload = (size_t)existing->keySize + (size_t)existing->valueSize;
++                    tml_egl_queue_bytes = tml_egl_queue_bytes > oldPayload ? (tml_egl_queue_bytes - oldPayload) : 0;
++                }
++                droppedExisting = existing;
+             }
+         } else {
+-            remove(tmpPath);
++            const size_t payload = (size_t)keySize + (size_t)valueSize;
++            if (tml_egl_queue_count < TML_EGL_BLOB_QUEUE_MAX_ITEMS &&
++                tml_egl_queue_bytes + payload <= TML_EGL_BLOB_QUEUE_MAX_BYTES) {
++                if (!tml_egl_worker_started) {
++                    if (pthread_create(&tml_egl_worker_thread, NULL, tml_egl_blob_writer_thread, NULL) == 0) {
++                        tml_egl_worker_started = true;
++                    } else {
++                        workerUnavailable = true;
++                    }
++                }
++                if (tml_egl_worker_started) {
++                    if (tml_egl_queue_tail) {
++                        tml_egl_queue_tail->next = job;
++                    } else {
++                        tml_egl_queue_head = job;
++                    }
++                    tml_egl_queue_tail = job;
++                    tml_egl_queue_count++;
++                    tml_egl_queue_bytes += payload;
++                    pthread_cond_signal(&tml_egl_queue_cond);
++                    job = NULL;
++                    keyCopy = NULL;
++                    valCopy = NULL;
++                    queued = true;
++                }
++            }
+         }
+     }
+-    SDL_UnlockMutex(tml_egl_blob_mutex);
++    pthread_mutex_unlock(&tml_egl_queue_mutex);
++
++    SDL_free(replacedVal);
++    if (droppedExisting) {
++        SDL_free(droppedExisting->key);
++        SDL_free(droppedExisting->value);
++        SDL_free(droppedExisting);
++    }
++    if (queued) {
++        SDL_free(valCopy);
++        SDL_free(keyCopy);
++        SDL_free(job);
++        return;
++    }
++    SDL_free(valCopy);
++    SDL_free(keyCopy);
++    SDL_free(job);
++
++    if (workerUnavailable) {
++        tml_egl_write_blob_sync(dir, name, path, tmpPath, key, (Uint32)keySize, value, (Uint32)valueSize);
++    }
+ }
+
+ static EGLsizeiANDROID tml_egl_get_blob(const void *key, EGLsizeiANDROID keySize, void *value, EGLsizeiANDROID valueSize)
+ {
++    char dir[512];
++    char name[42];
+     char path[640];
++    if (!tml_egl_blob_mutex || !key || keySize <= 0 || keySize > (256 * 1024)) {
++        return 0;
++    }
+     SDL_LockMutex(tml_egl_blob_mutex);
+-    if (!tml_egl_blob_path(key, keySize, path, sizeof(path))) {
+-        SDL_UnlockMutex(tml_egl_blob_mutex);
++    SDL_strlcpy(dir, tml_egl_blob_dir, sizeof(dir));
++    SDL_UnlockMutex(tml_egl_blob_mutex);
++
++    if (!tml_egl_blob_path_from_dir(dir, key, keySize, path, sizeof(path), name, sizeof(name))) {
+         return 0;
+     }
++
++    // Serve recently written blobs directly from the async queue before disk flush finishes.
++    pthread_mutex_lock(&tml_egl_queue_mutex);
++    {
++        const TmlEglBlobWriteJob *hit = NULL;
++        for (const TmlEglBlobWriteJob *it = tml_egl_queue_head; it != NULL; it = it->next) {
++            if (SDL_strcmp(it->dir, dir) == 0 &&
++                SDL_strcmp(it->name, name) == 0 &&
++                it->keySize == (Uint32)keySize &&
++                SDL_memcmp(it->key, key, (size_t)keySize) == 0) {
++                hit = it;
++                break;
++            }
++        }
++        if (!hit && tml_egl_active_job &&
++            SDL_strcmp(tml_egl_active_job->dir, dir) == 0 &&
++            SDL_strcmp(tml_egl_active_job->name, name) == 0 &&
++            tml_egl_active_job->keySize == (Uint32)keySize &&
++            SDL_memcmp(tml_egl_active_job->key, key, (size_t)keySize) == 0) {
++            hit = tml_egl_active_job;
++        }
++        if (hit) {
++            EGLsizeiANDROID queuedResult = (EGLsizeiANDROID)hit->valueSize;
++            if (value && valueSize >= queuedResult) {
++                SDL_memcpy(value, hit->value, (size_t)queuedResult);
++            }
++            pthread_mutex_unlock(&tml_egl_queue_mutex);
++            return queuedResult;
++        }
++    }
++    pthread_mutex_unlock(&tml_egl_queue_mutex);
++
+     EGLsizeiANDROID result = 0;
+     FILE *fp = fopen(path, "rb");
+     if (fp) {
+@@ -790,24 +1074,37 @@ static EGLsizeiANDROID tml_egl_get_blob(const void *key, EGLsizeiANDROID keySize
+         }
+         fclose(fp);
+         if (result && value && valueSize >= result) {
+-            int i = tml_egl_find_blob(path + SDL_strlen(tml_egl_blob_dir) + 1);
+-            if (i >= 0) {
+-                TmlEglBlob *entry = &tml_egl_blobs[i];
+-                entry->access = ++tml_egl_blob_order;
+-                // Persist recency across launches without writing on every hit.
+-                time_t now = time(NULL);
+-                if (now - entry->modified >= 60 && utime(path, NULL) == 0) {
+-                    entry->modified = now;
++            bool needUtime = false;
++            SDL_LockMutex(tml_egl_blob_mutex);
++            if (SDL_strcmp(dir, tml_egl_blob_dir) == 0) {
++                int i = tml_egl_find_blob(name);
++                if (i >= 0) {
++                    TmlEglBlob *entry = &tml_egl_blobs[i];
++                    entry->access = ++tml_egl_blob_order;
++                    // Persist recency across launches without writing on every hit.
++                    time_t now = time(NULL);
++                    if (now - entry->modified >= 60) {
++                        entry->modified = now;
++                        needUtime = true;
++                    }
+                 }
+             }
++            SDL_UnlockMutex(tml_egl_blob_mutex);
++            if (needUtime) {
++                (void)utime(path, NULL);
++            }
+         }
+     } else if (errno == ENOENT) {
+-        int i = tml_egl_find_blob(path + SDL_strlen(tml_egl_blob_dir) + 1);
+-        if (i >= 0) {
+-            tml_egl_forget_blob(i);
++        SDL_LockMutex(tml_egl_blob_mutex);
++        if (SDL_strcmp(dir, tml_egl_blob_dir) == 0) {
++            int i = tml_egl_find_blob(name);
++            struct stat st;
++            if (i >= 0 && lstat(path, &st) != 0 && errno == ENOENT) {
++                tml_egl_forget_blob(i);
++            }
+         }
++        SDL_UnlockMutex(tml_egl_blob_mutex);
+     }
+-    SDL_UnlockMutex(tml_egl_blob_mutex);
+     return result;
+ }
+
+@@ -831,6 +1128,7 @@ static void tml_egl_attach_blob_cache(SDL_VideoDevice *_this)
+             return;
+         }
+     }
++    tml_egl_flush_and_stop_blob_writer();
+     mkdir(dir, 0700);
+     DIR *dp = opendir(dir);
+     if (!dp) {
