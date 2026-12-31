@@ -1,0 +1,403 @@
+name: Full Verification & Infer Release APKs
+
+on:
+  push:
+    branches:
+      - "ci/**"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to test (leave empty for current ref)"
+        required: false
+        default: ""
+        type: string
+      infer_tester:
+        description: "Build side-by-side Infer release APK (-PinferTester / app.com.tmlpocket.infer)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-test-${{ github.ref }}-${{ inputs.ref || 'self' }}
+  cancel-in-progress: true
+
+jobs:
+  repo-and-native-checks:
+    name: Repo, Scripts & Rust Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check layout, language, boundaries, strings, and patch layout
+        shell: pwsh
+        run: ./scripts/checks/check-layout.ps1
+
+      - name: Run launcher Python test suites
+        shell: bash
+        run: python -m unittest discover -s scripts/checks -p 'test_*.py' -v
+
+      - name: Run patch checkout Python test suites
+        shell: bash
+        run: python -m unittest discover -s external/tML-Pocket-Patches/scripts/checks -p 'test_*.py' -v
+
+      - name: Verify runtime manifest and pinned native submodules
+        shell: pwsh
+        run: |
+          ./scripts/checks/check-runtime.ps1
+          ./scripts/checks/check-native-sources.ps1
+          python scripts/build/prepare-launcher-linux.py verify-sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline translation runtime checks
+        shell: bash
+        run: node scripts/checks/translation-runtime.cjs
+
+      - name: Run full Rust workspace host tests
+        shell: bash
+        run: cargo test --manifest-path android/native/perf-rs/Cargo.toml --workspace --no-fail-fast
+
+      - name: Check Rust formatting (advisory)
+        continue-on-error: true
+        shell: bash
+        run: cargo fmt --manifest-path android/native/perf-rs/Cargo.toml --all -- --check
+
+  managed-tests:
+    name: Managed Build & C# Regression Suites
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache tModLoader compile references
+        id: cache-tml
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tml-ref
+          key: tml-ref-${{ runner.os }}-v2026.10.3.1
+
+      - name: Download tModLoader compile references
+        if: steps.cache-tml.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $refDir = Join-Path $env:RUNNER_TEMP 'tml-ref'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'tModLoader.zip'
+          New-Item -ItemType Directory -Path $refDir -Force | Out-Null
+          curl.exe -fSL 'https://github.com/tModLoader/tModLoader/releases/download/v2026.10.3.1/tModLoader.zip' -o $zipPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $refDir -Force
+          Remove-Item -LiteralPath $zipPath -Force
+
+      - name: Stage compile-only game references
+        env:
+          TML_REFERENCE_ROOT: ${{ runner.temp }}/tml-ref
+        shell: pwsh
+        run: ./scripts/build/prepare-game-references.ps1
+
+      - name: Build managed solution and LauncherSaves harness
+        env:
+          DirectoryBuildPropsPath: ${{ github.workspace }}\managed\Directory.Build.props
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build MobileLauncher.slnx -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build scripts/checks/LauncherSaves/LauncherSaves.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run all managed C# regression suites
+        env:
+          DirectoryBuildPropsPath: ${{ github.workspace }}\managed\Directory.Build.props
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suites = @(
+            'scripts/checks/StoreCatalog',
+            'scripts/checks/SteamCloudRoutes',
+            'scripts/checks/SaveCore',
+            'scripts/checks/ControlLayers',
+            'scripts/checks/InventoryEquipment',
+            'scripts/checks/ExternalUiTransform',
+            'scripts/checks/GameplayInput',
+            'scripts/checks/PeTextures',
+            'scripts/checks/ModCompatibility',
+            'scripts/checks/ModConfigRegression',
+            'external/tML-Pocket-Patches/Tests'
+          )
+          $failed = @()
+          foreach ($suite in $suites) {
+            Write-Output "::group::Managed suite: $suite"
+            dotnet run --project $suite -c Release
+            if ($LASTEXITCODE -eq 0) {
+              Write-Output "PASS: $suite"
+            } else {
+              Write-Output "::error::Managed regression failed in $suite"
+              $failed += $suite
+            }
+            Write-Output "::endgroup::"
+          }
+          if ($failed.Count -gt 0) {
+            throw "Failed managed suites: $($failed -join ', ')"
+          }
+
+      - name: Check managed formatting (advisory)
+        continue-on-error: true
+        shell: pwsh
+        run: python scripts/checks/check_managed_format.py
+
+  android-tests-and-apks:
+    name: Android Tests & Infer Release APK (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            arm32: false
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            arm32: true
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: android/gradle/libs.versions.toml
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust Android target
+        shell: bash
+        run: rustup target add "${{ matrix.rust_target }}"
+
+      - name: Set up Android SDK, NDK, and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
+
+          AVAIL="$("${SDKMANAGER}" --channel=3 --list 2>/dev/null || true)"
+          pick_pkg() {
+            echo "${AVAIL}" | awk '{print $1}' | grep -E "$1" | sort -V | tail -n 1 || true
+          }
+
+          PLATFORM_PKG="$(pick_pkg '^platforms;android-37(\.0)?$')"
+          BUILD_TOOLS_PKG="$(pick_pkg '^build-tools;37\.')"
+          CMAKE_PKG="$(pick_pkg '^cmake;(3\.28\.3|3\.31\.6|3\.22\.1)$')"
+          NDK_PKG="$(pick_pkg '^ndk;30\.0\.14904198$')"
+
+          PKGS=()
+          for pkg in "${PLATFORM_PKG}" "${BUILD_TOOLS_PKG}" "${CMAKE_PKG}" "${NDK_PKG}"; do
+            if [[ -n "${pkg}" ]]; then
+              PKGS+=("${pkg}")
+            fi
+          done
+          echo "Installing SDK packages: ${PKGS[*]}"
+          if [[ ${#PKGS[@]} -eq 0 ]]; then
+            echo "No matching packages found." >&2
+            exit 1
+          fi
+          (yes || true) | "${SDKMANAGER}" --channel=3 "${PKGS[@]}"
+          (yes || true) | "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
+
+      - name: Cache tModLoader compile references
+        id: cache-tml
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tml-ref
+          key: tml-ref-${{ runner.os }}-v2026.10.3.1
+
+      - name: Download tModLoader compile references
+        if: steps.cache-tml.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tml-ref"
+          curl -fSL "https://github.com/tModLoader/tModLoader/releases/download/v2026.10.3.1/tModLoader.zip" \
+            -o "${RUNNER_TEMP}/tModLoader.zip"
+          unzip -q "${RUNNER_TEMP}/tModLoader.zip" -d "${RUNNER_TEMP}/tml-ref"
+          rm -f "${RUNNER_TEMP}/tModLoader.zip"
+
+      - name: Configure ephemeral release signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEY_DIR="${HOME}/.android/tml-pocket-release"
+          mkdir -p "${KEY_DIR}"
+          chmod 700 "${KEY_DIR}"
+          if [[ -n "${RELEASE_KEYSTORE_BASE64}" && -n "${RELEASE_KEYSTORE_PASSWORD}" ]]; then
+            printf '%s' "${RELEASE_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > "${KEY_DIR}/release.p12"
+            chmod 600 "${KEY_DIR}/release.p12"
+            printf 'storePassword=%s\n' "${RELEASE_KEYSTORE_PASSWORD}" > "${KEY_DIR}/signing.properties"
+            chmod 600 "${KEY_DIR}/signing.properties"
+            echo "Using repository release signing keystore."
+          else
+            keytool -genkeypair \
+              -keystore "${KEY_DIR}/release.p12" \
+              -storetype PKCS12 \
+              -storepass "tml-infer-ci" \
+              -alias "tml-pocket" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=tML-Pocket Infer CI"
+            chmod 600 "${KEY_DIR}/release.p12"
+            printf 'storePassword=tml-infer-ci\n' > "${KEY_DIR}/signing.properties"
+            chmod 600 "${KEY_DIR}/signing.properties"
+            echo "Using ephemeral CI signing keystore."
+          fi
+
+      - name: Run Android unit tests and build Infer release APK
+        env:
+          TML_REFERENCE_ROOT: ${{ runner.temp }}/tml-ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          cd android
+          tasks=(:app:testDebugUnitTest :app:assembleRelease)
+          if [[ "${{ matrix.arm32 }}" == "true" ]]; then
+            tasks+=(-Parm32)
+          fi
+          if [[ "${{ github.event_name }}" != "workflow_dispatch" || "${{ inputs.infer_tester }}" != "false" ]]; then
+            tasks+=(-PinferTester)
+          fi
+          ./gradlew "${tasks[@]}" --no-daemon --stacktrace
+
+      - name: Verify and stage release APK
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ABI="${{ matrix.abi }}"
+          USE_INFER="true"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.infer_tester }}" == "false" ]]; then
+            USE_INFER="false"
+          fi
+          if [[ "${USE_INFER}" == "true" ]]; then
+            VARIANT="infer-release"
+            EXPECTED_PKG="app.com.tmlpocket.infer"
+          else
+            VARIANT="release"
+            EXPECTED_PKG="app.com.tmlpocket"
+          fi
+
+          APK_SRC="$(find android/app/build/outputs/apk/release -type f -name "*${ABI}*.apk" | head -n 1)"
+          if [[ -z "${APK_SRC}" || ! -f "${APK_SRC}" ]]; then
+            echo "No release APK matching '*${ABI}*.apk' found:" >&2
+            find android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          "${APKSIGNER}" verify --verbose --print-certs "${APK_SRC}"
+
+          AAPT2="$(find "${ANDROID_HOME}/build-tools" -type f -name aapt2 | sort -V | tail -n 1)"
+          ACTUAL_PKG="$("${AAPT2}" dump packagename "${APK_SRC}")"
+          echo "APK package name: ${ACTUAL_PKG}"
+          if [[ "${ACTUAL_PKG}" != "${EXPECTED_PKG}" ]]; then
+            echo "Expected package '${EXPECTED_PKG}', got '${ACTUAL_PKG}'" >&2
+            exit 1
+          fi
+
+          if [[ "${ABI}" == "arm64-v8a" ]]; then
+            pwsh -NoProfile -File scripts/checks/check-apk.ps1 -ApkPath "${APK_SRC}"
+          else
+            entries="$(jar tf "${APK_SRC}")"
+            for lib in libmain.so libtml_ui.so libtml_arm_unwind.so libSDL3.so libSDL2_compat.so libFNA3D_sdl3.so libFAudio_sdl3.so libtheorafile.so libterraria_converter.so libc++_shared.so; do
+              if ! grep -Fxq "lib/armeabi-v7a/${lib}" <<< "${entries}"; then
+                echo "Missing ARM32 native library: lib/armeabi-v7a/${lib}" >&2
+                exit 1
+              fi
+              echo "Found lib/armeabi-v7a/${lib}"
+            done
+          fi
+
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          mkdir -p build/test-apks
+          APK_NAME="tML-Pocket-Launcher-${VARIANT}-${ABI}-${SHORT_SHA}.apk"
+          cp "${APK_SRC}" "build/test-apks/${APK_NAME}"
+          SHA256="$(sha256sum "build/test-apks/${APK_NAME}" | awk '{print $1}')"
+          SIZE="$(stat -c%s "build/test-apks/${APK_NAME}")"
+          echo "apk_path=build/test-apks/${APK_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_name=apk-${VARIANT}-${ABI}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### ${VARIANT} APK (${ABI})"
+            echo "- **Package ID:** \`${ACTUAL_PKG}\`"
+            echo "- **File:** \`${APK_NAME}\`"
+            echo "- **Size:** ${SIZE} bytes"
+            echo "- **SHA-256:** \`${SHA256}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.apk_path }}
+          retention-days: 14
+
+      - name: Upload Android unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-reports-${{ matrix.abi }}
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest
+            android/app/build/test-results/testDebugUnitTest
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Clean up signing credentials
+        if: always()
+        shell: bash
+        run: rm -rf "${HOME}/.android/tml-pocket-release"
